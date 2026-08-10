@@ -27,6 +27,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
+    /// Overwrite an existing SRT output without prompting.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
     /// Local GGML model path, or a model name resolved from the model directory.
     #[arg(short, long, default_value = "large-v3")]
     pub model: String,

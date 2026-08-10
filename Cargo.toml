@@ -14,5 +14,6 @@ cuda = ["whisper-rs/cuda"]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 hound = "3.5"
+same-file = "1.0"
 tempfile = "3.20"
 whisper-rs = { version = "0.16", default-features = false }
