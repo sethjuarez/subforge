@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 
@@ -73,7 +75,7 @@ pub fn extract_audio(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn read_pcm_wav(path: &Path) -> Result<Vec<f32>> {
+pub fn open_pcm_wav(path: &Path) -> Result<hound::WavReader<BufReader<File>>> {
     let reader = hound::WavReader::open(path).with_context(|| {
         format!(
             "ffmpeg did not produce a readable WAV file at {}",
@@ -96,20 +98,7 @@ pub fn read_pcm_wav(path: &Path) -> Result<Vec<f32>> {
         );
     }
 
-    reader
-        .into_samples::<i16>()
-        .map(|sample| {
-            sample
-                .map(|value| {
-                    if value == i16::MIN {
-                        -1.0
-                    } else {
-                        f32::from(value) / f32::from(i16::MAX)
-                    }
-                })
-                .context("failed while reading PCM samples from temporary WAV")
-        })
-        .collect()
+    Ok(reader)
 }
 
 fn command_error(stderr: &[u8]) -> String {

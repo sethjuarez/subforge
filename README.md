@@ -4,7 +4,8 @@ Subforge is a local video-to-SRT transcription CLI. It uses `ffprobe` and
 `ffmpeg` to extract a 16 kHz mono WAV file, then transcribes it with
 [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) through
 [`whisper-rs`](https://crates.io/crates/whisper-rs). Audio and models remain on
-your machine.
+your machine. Long recordings are processed in overlapping 30-second windows,
+so PCM sample memory is bounded rather than growing with recording length.
 
 ## Requirements
 
@@ -60,5 +61,6 @@ subforge recording.mp4 --model large-v3
 ```
 
 Without `--output`, Subforge writes an adjacent `.srt` file, for example
-`recording.mp4` becomes `recording.srt`. It refuses to overwrite an existing
-file. Run `subforge --help` for all options.
+`recording.mp4` becomes `recording.srt`. If that file already exists, Subforge
+asks before replacing it; use `-y` or `--yes` to overwrite without prompting.
+Run `subforge --help` for all options.
