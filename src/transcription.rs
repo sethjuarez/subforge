@@ -41,22 +41,21 @@ pub fn transcribe(
         let mut chunk_segments = transcribe_chunk(&mut state, &samples, language)?;
         offset_segments(&mut chunk_segments, start_sample);
 
-        segments.extend(
-            chunk_segments
-                .into_iter()
-                .filter(|segment| segment_start_sample(segment) >= start_sample),
-        );
-
-        let completed_samples = if end_sample < sample_count {
-            overlap = samples.split_off(STEP_SAMPLES);
+        let primary_end = if end_sample < sample_count {
             start_sample + STEP_SAMPLES
         } else {
             sample_count
         };
+        retain_window_segments(&mut chunk_segments, start_sample, primary_end);
+        append_chunk(&mut segments, chunk_segments, start_sample);
+
+        if end_sample < sample_count {
+            overlap = samples.split_off(STEP_SAMPLES);
+        }
 
         eprintln!(
             "Transcribing: {}%",
-            progress_percent(completed_samples, sample_count)
+            progress_percent(primary_end, sample_count)
         );
     }
 
@@ -166,10 +165,110 @@ fn offset_segments(segments: &mut [Segment], sample_offset: usize) {
     }
 }
 
-fn segment_start_sample(segment: &Segment) -> usize {
-    usize::try_from(segment.start_centiseconds.max(0))
-        .unwrap_or(usize::MAX)
-        .saturating_mul(SAMPLE_RATE / 100)
+fn retain_window_segments(segments: &mut Vec<Segment>, start_sample: usize, end_sample: usize) {
+    // The next window owns cues that begin in the trailing overlap.
+    segments.retain(|segment| {
+        let start = usize::try_from(segment.start_centiseconds.max(0))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SAMPLE_RATE / 100);
+        start >= start_sample && start < end_sample
+    });
+}
+
+fn append_chunk(segments: &mut Vec<Segment>, chunk: Vec<Segment>, start_sample: usize) {
+    let boundary = (start_sample / (SAMPLE_RATE / 100)) as i64;
+    let previous_end = segments
+        .last()
+        .map_or(0, |segment| segment.end_centiseconds);
+    let overlap_end = previous_end.min(boundary + (OVERLAP_SECONDS * 100) as i64);
+    let previous_start = segments
+        .iter()
+        .rposition(|segment| segment.end_centiseconds <= boundary)
+        .map_or(0, |index| index + 1);
+    let previous_words: Vec<_> = segments[previous_start..]
+        .iter()
+        .flat_map(|segment| normalized_words(&segment.text))
+        .collect();
+    let next_words: Vec<_> = chunk
+        .iter()
+        .take_while(|segment| segment.start_centiseconds < overlap_end)
+        .flat_map(|segment| normalized_words(&segment.text))
+        .collect();
+    let mut duplicate_words = (1..=previous_words.len().min(next_words.len()))
+        .rev()
+        .find(|&count| previous_words[previous_words.len() - count..] == next_words[..count])
+        .unwrap_or(0);
+
+    // A hard cutoff can turn "my plan" into "my planet". Prefer the continuation
+    // only when at least two preceding words agree and just the final word differs.
+    if duplicate_words == 0 && previous_end == boundary + (OVERLAP_SECONDS * 100) as i64 {
+        let matching_words = (2..=previous_words.len().min(next_words.len()).saturating_sub(1))
+            .rev()
+            .find(|&count| {
+                previous_words[previous_words.len() - count - 1..previous_words.len() - 1]
+                    == next_words[..count]
+            });
+        if let Some(count) = matching_words {
+            remove_cutoff_suffix(segments, count + 1, boundary);
+            segments.extend(chunk);
+            return;
+        }
+    }
+
+    for mut segment in chunk {
+        if duplicate_words > 0 {
+            let mut trim_end = 0;
+            for part in segment.text.split_inclusive(char::is_whitespace) {
+                let is_word = !normalize_word(part.trim()).is_empty();
+                if duplicate_words == 0 && is_word {
+                    break;
+                }
+                trim_end += part.len();
+                if is_word {
+                    duplicate_words -= 1;
+                }
+            }
+            segment.text = segment.text[trim_end..].trim_start().to_owned();
+            if segment.text.is_empty() {
+                continue;
+            }
+            segment.start_centiseconds = segment.start_centiseconds.max(previous_end);
+        }
+        segments.push(segment);
+    }
+}
+
+fn remove_cutoff_suffix(segments: &mut Vec<Segment>, mut words: usize, boundary: i64) {
+    while words > 0 {
+        let segment = segments
+            .last_mut()
+            .expect("matched suffix must exist in the preceding segments");
+        let mut text = segment.text.trim_end();
+        while words > 0 && !text.is_empty() {
+            let start = text.rfind(char::is_whitespace).unwrap_or(0);
+            if !normalize_word(text[start..].trim()).is_empty() {
+                words -= 1;
+            }
+            text = text[..start].trim_end();
+        }
+        if text.is_empty() {
+            segments.pop();
+        } else {
+            segment.text = text.to_owned();
+            segment.end_centiseconds = segment.end_centiseconds.min(boundary);
+        }
+    }
+}
+
+fn normalized_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_whitespace()
+        .map(normalize_word)
+        .filter(|word| !word.is_empty())
+}
+
+fn normalize_word(word: &str) -> String {
+    word.trim_matches(|character: char| !character.is_alphanumeric())
+        .to_lowercase()
 }
 
 fn progress_percent(completed_samples: usize, total_samples: usize) -> usize {
@@ -207,8 +306,8 @@ fn context_parameters(device: Device) -> Result<WhisperContextParameters<'static
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_SAMPLES, OVERLAP_SAMPLES, SAMPLE_RATE, STEP_SAMPLES, chunk_ranges, offset_segments,
-        progress_percent,
+        CHUNK_SAMPLES, OVERLAP_SAMPLES, SAMPLE_RATE, STEP_SAMPLES, append_chunk, chunk_ranges,
+        offset_segments, progress_percent, retain_window_segments,
     };
     use crate::Segment;
 
@@ -249,7 +348,13 @@ mod tests {
     #[test]
     fn windows_always_include_new_samples_and_cover_the_entire_recording() {
         for step in 1..=10 {
-            for tail in [0, 1, OVERLAP_SAMPLES - 1, OVERLAP_SAMPLES, OVERLAP_SAMPLES + 1] {
+            for tail in [
+                0,
+                1,
+                OVERLAP_SAMPLES - 1,
+                OVERLAP_SAMPLES,
+                OVERLAP_SAMPLES + 1,
+            ] {
                 let sample_count = step * STEP_SAMPLES + tail;
                 let mut previous_end = 0;
                 for (start, end) in chunk_ranges(sample_count) {
@@ -264,6 +369,227 @@ mod tests {
                 assert_eq!(previous_end, sample_count);
             }
         }
+    }
+
+    fn segment(start: i64, end: i64, text: &str) -> Segment {
+        Segment {
+            start_centiseconds: start,
+            end_centiseconds: end,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn removes_boundary_phrase_without_losing_the_new_words() {
+        let previous = segment(2_700, 3_000, "Thank you for helping me pick the best");
+        let mut segments = vec![previous.clone()];
+        append_chunk(
+            &mut segments,
+            vec![segment(
+                2_900,
+                3_400,
+                "me pick the best model for this plan.",
+            )],
+            STEP_SAMPLES,
+        );
+        assert_eq!(
+            segments,
+            vec![previous, segment(3_000, 3_400, "model for this plan.")]
+        );
+    }
+
+    #[test]
+    fn matches_case_and_punctuation_across_multiple_cues() {
+        let mut segments = vec![
+            segment(2_800, 2_950, "on the side,"),
+            segment(2_950, 3_000, "it's letting me know."),
+        ];
+        let previous = segments.clone();
+        append_chunk(
+            &mut segments,
+            vec![
+                segment(2_900, 2_950, "Side! It's"),
+                segment(2_950, 2_990, "letting me"),
+                segment(2_990, 3_400, "know that it needs my input."),
+            ],
+            STEP_SAMPLES,
+        );
+        assert_eq!(&segments[..2], &previous);
+        assert_eq!(
+            segments[2],
+            segment(3_000, 3_400, "that it needs my input.")
+        );
+        assert_eq!(segments.len(), 3);
+    }
+
+    #[test]
+    fn removes_a_fully_duplicated_cue_and_keeps_the_following_cue() {
+        let previous = segment(2_800, 3_000, "Send it off.");
+        let following = segment(3_000, 3_400, "Then open the editor.");
+        let mut segments = vec![previous.clone()];
+        append_chunk(
+            &mut segments,
+            vec![segment(2_900, 3_000, "send it off!"), following.clone()],
+            STEP_SAMPLES,
+        );
+        assert_eq!(segments, vec![previous, following]);
+    }
+
+    #[test]
+    fn replaces_a_cutoff_word_when_the_preceding_phrase_matches() {
+        let mut segments = vec![segment(2_800, 3_000, "Earlier words. And my planet.")];
+        append_chunk(
+            &mut segments,
+            vec![segment(2_900, 3_400, "And my plan is ready.")],
+            STEP_SAMPLES,
+        );
+        assert_eq!(
+            segments,
+            vec![
+                segment(2_800, 2_900, "Earlier words."),
+                segment(2_900, 3_400, "And my plan is ready."),
+            ]
+        );
+    }
+
+    #[test]
+    fn replaces_a_cutoff_phrase_split_across_cues() {
+        let mut segments = vec![
+            segment(2_700, 2_920, "Earlier words. Or more"),
+            segment(2_920, 3_000, "likely cope"),
+        ];
+        append_chunk(
+            &mut segments,
+            vec![segment(2_900, 3_400, "Or more likely Copilot did.")],
+            STEP_SAMPLES,
+        );
+        assert_eq!(
+            segments,
+            vec![
+                segment(2_700, 2_900, "Earlier words."),
+                segment(2_900, 3_400, "Or more likely Copilot did."),
+            ]
+        );
+    }
+
+    #[test]
+    fn requires_a_hard_cutoff_and_two_matching_words_to_replace_a_suffix() {
+        for (end, old, new) in [
+            (2_990, "And my planet.", "And my plan is ready."),
+            (3_000, "My planet.", "My plan is ready."),
+            (3_000, "And my other planet.", "And my plan is ready."),
+        ] {
+            let previous = segment(2_800, end, old);
+            let next = segment(2_900, 3_400, new);
+            let mut segments = vec![previous.clone()];
+            append_chunk(&mut segments, vec![next.clone()], STEP_SAMPLES);
+            assert_eq!(segments, vec![previous, next]);
+        }
+    }
+
+    #[test]
+    fn handles_a_single_repeated_word_and_unicode_word_boundaries() {
+        let mut segments = vec![segment(2_800, 3_000, "software engineer.")];
+        append_chunk(
+            &mut segments,
+            vec![segment(2_900, 3_400, "engineer, not just for code.")],
+            STEP_SAMPLES,
+        );
+        assert_eq!(segments[1], segment(3_000, 3_400, "not just for code."));
+
+        let mut segments = vec![segment(2_800, 3_000, "A caf\u{e9}.")];
+        append_chunk(
+            &mut segments,
+            vec![segment(
+                2_900,
+                3_400,
+                "CAF\u{c9},\n\u{2014} d\u{e9}j\u{e0} vu.",
+            )],
+            STEP_SAMPLES,
+        );
+        assert_eq!(segments[1].text, "d\u{e9}j\u{e0} vu.");
+    }
+
+    #[test]
+    fn preserves_repetition_outside_the_overlap_and_within_a_chunk() {
+        for (previous_end, next_start) in [(2_900, 2_900), (2_950, 2_950), (3_000, 3_100)] {
+            let previous = segment(2_800, previous_end, "Very good.");
+            let next = segment(next_start, 3_400, "Very good. Very, very good.");
+            let mut segments = vec![previous.clone()];
+            append_chunk(&mut segments, vec![next.clone()], STEP_SAMPLES);
+            assert_eq!(segments, vec![previous, next]);
+        }
+        let repeated = vec![
+            segment(0, 100, "Very good."),
+            segment(100, 200, "Very good."),
+        ];
+        let mut segments = Vec::new();
+        append_chunk(&mut segments, repeated.clone(), 0);
+        assert_eq!(segments, repeated);
+    }
+
+    #[test]
+    fn preserves_unmatched_boundary_words_and_empty_chunks() {
+        let previous = segment(2_800, 3_000, "Here is my plan.");
+        let next = segment(2_900, 3_400, "Please open the editor.");
+        let mut segments = vec![previous.clone()];
+        append_chunk(&mut segments, Vec::new(), STEP_SAMPLES);
+        append_chunk(&mut segments, vec![next.clone()], STEP_SAMPLES);
+        assert_eq!(segments, vec![previous, next]);
+    }
+
+    #[test]
+    fn ignores_whisper_segments_timestamped_before_the_current_window() {
+        let previous = segment(2_800, 3_000, "me pick the best");
+        let mut segments = vec![previous.clone()];
+        let mut chunk = vec![
+            segment(2_899, 3_000, "unreliable timestamp"),
+            segment(2_900, 3_400, "me pick the best model."),
+            segment(2_899, 3_000, "another unreliable timestamp"),
+        ];
+        retain_window_segments(&mut chunk, STEP_SAMPLES, STEP_SAMPLES * 2);
+        append_chunk(&mut segments, chunk, STEP_SAMPLES);
+        assert_eq!(segments, vec![previous, segment(3_000, 3_400, "model.")]);
+    }
+
+    #[test]
+    fn next_window_owns_cues_starting_in_the_trailing_overlap() {
+        let mut chunk = vec![
+            segment(2_400, 2_912, "how to use its tools."),
+            segment(2_964, 3_000, "tools,"),
+        ];
+        retain_window_segments(&mut chunk, 0, STEP_SAMPLES);
+        let mut segments = Vec::new();
+        append_chunk(&mut segments, chunk, 0);
+        append_chunk(
+            &mut segments,
+            vec![segment(2_900, 3_500, "tools and the prompt are the core.")],
+            STEP_SAMPLES,
+        );
+        assert_eq!(
+            segments,
+            vec![
+                segment(2_400, 2_912, "how to use its tools."),
+                segment(2_912, 3_500, "and the prompt are the core."),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_final_window_cues_through_eof_but_not_beyond_it() {
+        let mut segments = vec![
+            segment(2_900, 2_950, "last words"),
+            segment(2_950, 3_000, "more words"),
+            segment(3_000, 3_100, "beyond the audio"),
+        ];
+        retain_window_segments(&mut segments, 0, CHUNK_SAMPLES);
+        assert_eq!(
+            segments,
+            vec![
+                segment(2_900, 2_950, "last words"),
+                segment(2_950, 3_000, "more words"),
+            ]
+        );
     }
 
     #[test]

@@ -6,6 +6,12 @@ Subforge is a local video-to-SRT transcription CLI. It uses `ffprobe` and
 [`whisper-rs`](https://crates.io/crates/whisper-rs). Audio and models remain on
 your machine. Long recordings are processed in overlapping 30-second windows,
 so PCM sample memory is bounded rather than growing with recording length.
+Processing stops when a window reaches the end of the audio. The next window
+owns captions that start in the overlap. Matching words in captions crossing
+the boundary appear once, ignoring differences in case and surrounding
+punctuation. Unmatched words and repetitions outside the overlap are kept.
+At a hard cutoff, a matching phrase with one different final word uses the next
+window's version, which has more audio context.
 
 ## Requirements
 
