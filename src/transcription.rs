@@ -529,6 +529,28 @@ mod tests {
     }
 
     #[test]
+    fn removes_the_longest_repeated_phrase_heard_by_both_windows() {
+        let previous = segment(2_782, 3_000, "better over time and I can more and more");
+        let mut segments = vec![previous.clone()];
+        append_chunk(
+            &mut segments,
+            vec![segment(
+                2_900,
+                3_154,
+                "more and more efficiently automate my SDLC.",
+            )],
+            STEP_SAMPLES,
+        );
+        assert_eq!(
+            segments,
+            vec![
+                previous,
+                segment(3_000, 3_154, "efficiently automate my SDLC.")
+            ]
+        );
+    }
+
+    #[test]
     fn preserves_unmatched_boundary_words_and_empty_chunks() {
         let previous = segment(2_800, 3_000, "Here is my plan.");
         let next = segment(2_900, 3_400, "Please open the editor.");
