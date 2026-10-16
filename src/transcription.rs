@@ -41,20 +41,22 @@ pub fn transcribe(
         let mut chunk_segments = transcribe_chunk(&mut state, &samples, language)?;
         offset_segments(&mut chunk_segments, start_sample);
 
-        let primary_end = start_sample.saturating_add(STEP_SAMPLES).min(sample_count);
         segments.extend(
             chunk_segments
                 .into_iter()
                 .filter(|segment| segment_start_sample(segment) >= start_sample),
         );
 
-        if end_sample < sample_count {
+        let completed_samples = if end_sample < sample_count {
             overlap = samples.split_off(STEP_SAMPLES);
-        }
+            start_sample + STEP_SAMPLES
+        } else {
+            sample_count
+        };
 
         eprintln!(
             "Transcribing: {}%",
-            progress_percent(primary_end, sample_count)
+            progress_percent(completed_samples, sample_count)
         );
     }
 
@@ -141,10 +143,17 @@ fn chunk_ranges(sample_count: usize) -> Vec<(usize, usize)> {
         return Vec::new();
     }
 
-    (0..sample_count)
-        .step_by(STEP_SAMPLES)
-        .map(|start| (start, start.saturating_add(CHUNK_SAMPLES).min(sample_count)))
-        .collect()
+    let mut ranges = Vec::new();
+    let mut start = 0_usize;
+    loop {
+        let end = start.saturating_add(CHUNK_SAMPLES).min(sample_count);
+        ranges.push((start, end));
+        if end == sample_count {
+            break;
+        }
+        start += STEP_SAMPLES;
+    }
+    ranges
 }
 
 fn offset_segments(segments: &mut [Segment], sample_offset: usize) {
@@ -216,6 +225,45 @@ mod tests {
             ]
         );
         assert_eq!(CHUNK_SAMPLES - STEP_SAMPLES, OVERLAP_SAMPLES);
+    }
+
+    #[test]
+    fn stops_after_the_first_window_that_reaches_eof() {
+        assert!(chunk_ranges(0).is_empty());
+        for sample_count in [1, STEP_SAMPLES, STEP_SAMPLES + 1, CHUNK_SAMPLES] {
+            assert_eq!(chunk_ranges(sample_count), vec![(0, sample_count)]);
+        }
+
+        let sample_count = SAMPLE_RATE * 116 + 15_184;
+        assert_eq!(
+            chunk_ranges(sample_count),
+            vec![
+                (0, CHUNK_SAMPLES),
+                (STEP_SAMPLES, STEP_SAMPLES + CHUNK_SAMPLES),
+                (STEP_SAMPLES * 2, STEP_SAMPLES * 2 + CHUNK_SAMPLES),
+                (STEP_SAMPLES * 3, sample_count),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_always_include_new_samples_and_cover_the_entire_recording() {
+        for step in 1..=10 {
+            for tail in [0, 1, OVERLAP_SAMPLES - 1, OVERLAP_SAMPLES, OVERLAP_SAMPLES + 1] {
+                let sample_count = step * STEP_SAMPLES + tail;
+                let mut previous_end = 0;
+                for (start, end) in chunk_ranges(sample_count) {
+                    assert!(end > previous_end, "{sample_count}: redundant window");
+                    assert!(start <= previous_end, "{sample_count}: missing samples");
+                    assert!(end - start <= CHUNK_SAMPLES);
+                    if previous_end > 0 {
+                        assert_eq!(previous_end - start, OVERLAP_SAMPLES);
+                    }
+                    previous_end = end;
+                }
+                assert_eq!(previous_end, sample_count);
+            }
+        }
     }
 
     #[test]
